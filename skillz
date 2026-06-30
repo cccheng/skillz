@@ -1,0 +1,744 @@
+#!/usr/bin/env bash
+#
+# skillz — Browse Claude, Codex, and OpenCode skills with fzf.
+#
+# Discovers skills available from the current working location, groups them by
+# scope (project / global / built-in), colors entries by assistant + scope,
+# previews metadata plus a bounded read-only excerpt, and prints a
+# human-readable metadata block for the selected skill.
+#
+# Dependencies: Bash, fzf, and common POSIX utilities only (no jq/python/node).
+# The tool is read-only: it never sources, evals, or executes skill content.
+#
+# See interview/bash-fzf-skill-browser.md for the full specification.
+
+set -u
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+PROG=${0##*/}
+TAB=$(printf '\t')
+NL='
+'
+EXCERPT_LINES=40
+NAME_WIDTH=22
+
+# ---------------------------------------------------------------------------
+# Self path resolution (so the fzf preview can re-invoke this script)
+# ---------------------------------------------------------------------------
+resolve_self() {
+  case "$0" in
+    /*) printf '%s' "$0" ;;
+    */*) printf '%s/%s' "$PWD" "$0" ;;
+    *)
+      _cv=$(command -v "$0" 2>/dev/null || true)
+      if [ -n "$_cv" ]; then printf '%s' "$_cv"; else printf '%s' "$0"; fi
+      ;;
+  esac
+}
+SELF=$(resolve_self)
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+# sanitize: collapse TAB/CR/LF/ESC into spaces so a value is safe as one
+# TAB-delimited field and cannot inject terminal control sequences.
+sanitize() {
+  printf '%s' "$1" | LC_ALL=C tr '\011\012\015\033' '    '
+}
+
+# trim leading/trailing whitespace
+trim() {
+  printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+# strip one layer of matching surrounding quotes
+unquote() {
+  local _v
+  _v=$1
+  case "$_v" in
+    \"*\") _v=${_v#\"}; _v=${_v%\"} ;;
+    \'*\') _v=${_v#\'}; _v=${_v%\'} ;;
+  esac
+  printf '%s' "$_v"
+}
+
+# ---------------------------------------------------------------------------
+# Metadata extraction (simple, POSIX-only; never executes content)
+# ---------------------------------------------------------------------------
+
+# extract_fm_field FILE KEY
+# Reads a top-level "KEY: value" line from the leading YAML frontmatter block
+# (between the first pair of --- fences). Empty output if absent/unreadable.
+extract_fm_field() {
+  [ -r "$1" ] || return 0
+  LC_ALL=C awk -v key="$2" '
+    NR==1 && $0 !~ /^---[[:space:]]*$/ { exit }
+    NR==1 { infm=1; next }
+    infm && $0 ~ /^---[[:space:]]*$/ { exit }
+    infm {
+      pat="^" key ":"
+      if ($0 ~ pat) {
+        sub(pat "[ \t]*", "", $0)
+        sub(/[\r]+$/, "", $0)
+        print
+        exit
+      }
+    }
+  ' "$1"
+}
+
+# extract_body_paragraph FILE
+# First non-empty body line after frontmatter (Claude fallback behavior).
+extract_body_paragraph() {
+  [ -r "$1" ] || return 0
+  LC_ALL=C awk '
+    BEGIN { infm=0; seen=0 }
+    NR==1 && $0 ~ /^---[[:space:]]*$/ { infm=1; next }
+    infm && $0 ~ /^---[[:space:]]*$/ { infm=0; next }
+    infm { next }
+    {
+      line=$0
+      sub(/[\r]+$/, "", line)
+      gsub(/^[[:space:]]+/, "", line)
+      if (line == "") next
+      if (line ~ /^#/) next
+      if (line ~ /^---[[:space:]]*$/) next
+      print line
+      exit
+    }
+  ' "$1"
+}
+
+# extract_name FILE FALLBACK
+extract_name() {
+  local _n
+  _n=$(extract_fm_field "$1" name)
+  _n=$(trim "$(unquote "$(trim "$_n")")")
+  if [ -z "$_n" ]; then _n=$2; fi
+  printf '%s' "$_n"
+}
+
+# extract_desc FILE
+extract_desc() {
+  local _d
+  _d=$(extract_fm_field "$1" description)
+  _d=$(trim "$(unquote "$(trim "$_d")")")
+  if [ -z "$_d" ]; then
+    # Codex stores a short description under metadata.short_description.
+    _d=$(extract_fm_field "$1" short_description)
+    _d=$(trim "$(unquote "$(trim "$_d")")")
+  fi
+  if [ -z "$_d" ]; then
+    _d=$(extract_body_paragraph "$1")
+    _d=$(trim "$_d")
+  fi
+  printf '%s' "$_d"
+}
+
+# ---------------------------------------------------------------------------
+# Color
+# ---------------------------------------------------------------------------
+COLOR=1
+
+color_init() {
+  if [ -n "${NO_COLOR:-}" ]; then COLOR=0; fi
+  if [ "${SB_FORCE_NO_COLOR:-0}" = 1 ]; then COLOR=0; fi
+}
+
+cw() { # cw CODE TEXT
+  if [ "${COLOR:-1}" = 1 ]; then
+    printf '\033[%sm%s\033[0m' "$1" "$2"
+  else
+    printf '%s' "$2"
+  fi
+}
+
+# Assistant label: grey (bright-black), no brackets, to sit quietly next to the
+# cyan skill name.
+fmt_assist() {
+  cw 90 "$(printf '%-8s' "$1")"
+}
+
+# Scope label is plain text; color comes only from the fzf chrome theme.
+fmt_scope() {
+  printf '[%-8s]' "$1"
+}
+
+scope_rank() {
+  case "$1" in
+    project) printf '0' ;;
+    global) printf '1' ;;
+    built-in) printf '2' ;;
+    *) printf '3' ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+RECORDS=""
+
+emit_record() { # ASSISTANT SCOPE SKILL_MD SOURCE_TYPE
+  local _assist=$1 _scope=$2 _file=$3 _stype=$4 _dir _base _name _desc _rank
+  _dir=${_file%/SKILL.md}
+  _base=${_dir##*/}
+  _name=$(sanitize "$(extract_name "$_file" "$_base")")
+  _desc=$(sanitize "$(extract_desc "$_file")")
+  _rank=$(scope_rank "$_scope")
+  RECORDS="${RECORDS}${_rank}${TAB}${_assist}${TAB}${_scope}${TAB}${_name}${TAB}${_file}${TAB}${_stype}${TAB}${_desc}${NL}"
+}
+
+# scan_skills_dir DIR ASSISTANT SCOPE
+# Callback for walk_source_dirs (discovery path): emit a record for DIR/SKILL.md
+# (single-skill root) and for each DIR/*/SKILL.md (skills container).
+scan_skills_dir() {
+  local _d=$1 _a=$2 _s=$3 _sub _md
+  [ -d "$_d" ] || return 0
+  shopt -s nullglob
+  if [ -f "$_d/SKILL.md" ]; then
+    emit_record "$_a" "$_s" "$_d/SKILL.md" directory
+  fi
+  for _sub in "$_d"/*/; do
+    _md="${_sub%/}/SKILL.md"
+    [ -f "$_md" ] || continue
+    emit_record "$_a" "$_s" "$_md" directory
+  done
+  shopt -u nullglob
+}
+
+# walk_env_dirs CALLBACK VALUE ASSISTANT
+# Splits a colon-separated PATH-style VALUE (empties ignored) and invokes
+# CALLBACK <path> <assistant> global for each segment.
+walk_env_dirs() {
+  local _cb=$1 _val=$2 _a=$3 _oifs _p
+  [ -n "$_val" ] || return 0
+  _oifs=$IFS
+  IFS=':'
+  set -f               # split on ':' only, no globbing of segments
+  # shellcheck disable=SC2086
+  set -- $_val
+  set +f
+  IFS=$_oifs
+  for _p in "$@"; do
+    [ -n "$_p" ] || continue
+    "$_cb" "$_p" "$_a" global
+  done
+}
+
+# walk_source_dirs CALLBACK
+# Single source-of-truth enumeration of every candidate skills directory across
+# project (upward walk), global, built-in/plugin, and env-configured locations.
+# Invokes: CALLBACK <skills_dir> <assistant> <scope> for each. The callback
+# decides what to do (collect records for discovery, or run diagnostics).
+walk_source_dirs() {
+  local _cb=$1 _home _wd _parent _base
+  _home=${HOME:-}
+
+  # --- Project scope: walk upward from CWD, excluding HOME, to a safe boundary.
+  _wd=$PWD
+  while :; do
+    if [ -z "$_home" ] || [ "$_wd" != "$_home" ]; then
+      "$_cb" "$_wd/.claude/skills" claude project
+      "$_cb" "$_wd/.opencode/skills" opencode project
+      "$_cb" "$_wd/.agents/skills" standard project
+      "$_cb" "$_wd/.codex/skills" codex project
+    fi
+    [ "$_wd" = "/" ] && break
+    [ -n "$_home" ] && [ "$_wd" = "$_home" ] && break
+    _parent=$(dirname "$_wd")
+    [ "$_parent" = "$_wd" ] && break
+    _wd=$_parent
+  done
+
+  # --- Global scope (user-level).
+  if [ -n "$_home" ]; then
+    "$_cb" "$_home/.claude/skills" claude global
+    "$_cb" "$_home/.config/opencode/skills" opencode global
+    "$_cb" "$_home/.agents/skills" standard global
+    "$_cb" "$_home/.codex/skills" codex global
+  fi
+
+  # --- Built-in / plugin / system scope.
+  if [ -n "$_home" ]; then
+    shopt -s nullglob
+    for _base in "$_home"/.claude/plugins/*/skills \
+                 "$_home"/.claude/plugins/marketplaces/*/plugins/*/skills; do
+      "$_cb" "$_base" claude built-in
+    done
+    shopt -u nullglob
+  fi
+  "$_cb" "/etc/codex/skills" codex built-in
+
+  # --- Environment-configured extra source paths (colon-separated).
+  walk_env_dirs "$_cb" "${SKILL_BROWSER_CLAUDE_PATHS:-}" claude
+  walk_env_dirs "$_cb" "${SKILL_BROWSER_OPENCODE_PATHS:-}" opencode
+  walk_env_dirs "$_cb" "${SKILL_BROWSER_CODEX_PATHS:-}" codex
+}
+
+discover() {
+  RECORDS=""
+  walk_source_dirs scan_skills_dir
+}
+
+# sorted_records: stable order project>global>built-in, then assistant, then
+# name; exact-duplicate records removed.
+sorted_records() {
+  [ -n "$RECORDS" ] || return 0
+  printf '%s' "$RECORDS" \
+    | LC_ALL=C sort -t "$TAB" -k1,1n -k2,2 -k4,4 \
+    | LC_ALL=C awk 'NF { if (!seen[$0]++) print }'
+}
+
+# ---------------------------------------------------------------------------
+# Display line construction
+# ---------------------------------------------------------------------------
+# Builds two parallel streams from sorted records:
+#   - column 1 (display, possibly colored) used for --list and the fzf view
+#   - full TAB record (display + hidden fields) used as fzf input
+#
+# fzf line columns (TAB-delimited):
+#   1 display   2 name   3 assistant   4 scope   5 source_type   6 path   7 desc
+build_fzf_lines() {
+  sorted_records | while IFS="$TAB" read -r _rank _assist _scope _name _path _stype _desc; do
+    [ -n "$_assist" ] || continue
+    _da=$(fmt_assist "$_assist")
+    _ds=$(fmt_scope "$_scope")
+    # The full (single-line) description is kept; fzf clips it to the list
+    # pane width, so it fills the available space and adapts to any width.
+    # The skill name is the one colored element (cyan); everything else is
+    # plain, with the rest of the color coming from the fzf chrome theme.
+    _np=$(cw 36 "$(printf "%-${NAME_WIDTH}s" "$_name")")
+    _disp="$_da $_ds $_np $_desc"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$_disp" "$_name" "$_assist" "$_scope" "$_stype" "$_path" "$_desc"
+  done
+}
+
+build_display_lines() {
+  build_fzf_lines | cut -d "$TAB" -f1
+}
+
+# filter_fzf_lines SCOPE ASSISTANT  (empty = no filter on that axis)
+# Filters fzf lines on column 4 (scope) and column 3 (assistant).
+filter_fzf_lines() {
+  LC_ALL=C awk -F"$TAB" -v sc="$1" -v as="$2" \
+    '{ if ((sc=="" || $4==sc) && (as=="" || $3==as)) print }'
+}
+
+next_scope() { # current -> next (cycle incl. "all")
+  case "$1" in
+    "") printf 'project' ;;
+    project) printf 'global' ;;
+    global) printf 'built-in' ;;
+    *) printf '' ;;
+  esac
+}
+
+next_assist() { # current -> next (cycle incl. "all")
+  case "$1" in
+    "") printf 'claude' ;;
+    claude) printf 'codex' ;;
+    codex) printf 'opencode' ;;
+    opencode) printf 'standard' ;;
+    *) printf '' ;;
+  esac
+}
+
+# cmd_reload AXIS STATE_DIR COLOR_FLAG  (invoked by fzf 'reload' binds)
+# Advances the requested filter axis (scope|assist|none), persists it under
+# STATE_DIR, then prints the (re-discovered) fzf lines filtered by both axes.
+cmd_reload() {
+  local _axis=${1:-none} _sd=${2:-} _scope="" _assist=""
+  COLOR=${3:-0}
+  [ -n "$_sd" ] && [ -d "$_sd" ] || _sd=""
+  if [ -n "$_sd" ]; then
+    [ -f "$_sd/scope" ] && _scope=$(cat "$_sd/scope")
+    [ -f "$_sd/assist" ] && _assist=$(cat "$_sd/assist")
+    case "$_axis" in
+      scope) _scope=$(next_scope "$_scope"); printf '%s' "$_scope" >"$_sd/scope" ;;
+      assist) _assist=$(next_assist "$_assist"); printf '%s' "$_assist" >"$_sd/assist" ;;
+    esac
+  fi
+  discover
+  build_fzf_lines | filter_fzf_lines "$_scope" "$_assist"
+}
+
+# ---------------------------------------------------------------------------
+# Output blocks
+# ---------------------------------------------------------------------------
+print_troubleshooting() {
+  cat <<EOF
+No skills discovered.
+
+Troubleshooting:
+- Confirm fzf is installed and available on PATH.
+- Confirm Claude, Codex, or OpenCode skill locations exist
+  (e.g. ~/.claude/skills, ~/.config/opencode/skills, ~/.agents/skills).
+- Run from inside a project that contains a .claude/.opencode/.agents/.codex
+  skills directory (parent directories are searched too).
+- Set SKILL_BROWSER_CLAUDE_PATHS / SKILL_BROWSER_OPENCODE_PATHS /
+  SKILL_BROWSER_CODEX_PATHS (colon-separated) to add custom source paths.
+EOF
+}
+
+print_metadata_block() { # name assistant scope source_type path desc
+  printf 'Skill: %s\n' "$1"
+  printf 'Assistant: %s\n' "$2"
+  printf 'Scope: %s\n' "$3"
+  printf 'Source Type: %s\n' "$4"
+  printf 'Path: %s\n' "$5"
+  printf 'Description: %s\n' "$6"
+}
+
+# render_excerpt FILE COLOR_FLAG
+# Prints the first $EXCERPT_LINES lines of FILE. When color is on AND bat (or
+# batcat) is installed, render with syntax highlighting; otherwise fall back to
+# a plain `head` with terminal-escape sequences stripped (the safe default,
+# which also guarantees no embedded control codes from untrusted files).
+render_excerpt() {
+  local _file=$1 _color=${2:-0} _bat
+  if [ ! -r "$_file" ]; then
+    printf '(unable to read skill file)\n'
+    return 0
+  fi
+  if [ "$_color" = 1 ]; then
+    _bat=$(command -v bat 2>/dev/null || command -v batcat 2>/dev/null || true)
+    if [ -n "$_bat" ]; then
+      "$_bat" --paging=never --color=always --style=plain \
+        --theme="${SKILL_BROWSER_BAT_THEME:-Nord}" \
+        --language=markdown --line-range="1:$EXCERPT_LINES" "$_file" 2>/dev/null && return 0
+    fi
+  fi
+  LC_ALL=C head -n "$EXCERPT_LINES" "$_file" | LC_ALL=C tr -d '\033\015'
+}
+
+# do_preview ASSISTANT SCOPE NAME SOURCE_TYPE PATH [COLOR_FLAG]  (invoked by fzf)
+do_preview() {
+  local _assist=${1:-} _scope=${2:-} _name=${3:-} _stype=${4:-} _file=${5:-} \
+        _color=${6:-0} _desc
+  _desc=$(sanitize "$(extract_desc "$_file")")
+  print_metadata_block "$_name" "$_assist" "$_scope" "$_stype" "$_file" "$_desc"
+  printf '\n--- Excerpt: first %d lines ---\n' "$EXCERPT_LINES"
+  render_excerpt "$_file" "$_color"
+}
+
+# print_keymap: shown in the preview pane when '?' is pressed.
+print_keymap() {
+  cat <<'EOF'
+skillz — key map
+
+  enter    Select skill (print its metadata block to stdout)
+  alt-f    Cycle scope filter:     all -> project -> global -> built-in -> all
+  alt-a    Cycle assistant filter: all -> claude -> codex -> opencode ->
+           standard -> all
+  ctrl-o   Open the highlighted SKILL.md in $PAGER (read-only)
+  ctrl-/   Toggle the preview pane
+  ?        Show this key map
+  esc      Quit without selecting
+
+(Move the cursor to restore the normal preview.)
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Doctor: read-only diagnostics over the same source locations.
+# ---------------------------------------------------------------------------
+DOC_ISSUES=""
+DOC_DIRS=0
+
+doctor_issue() { # SEVERITY TEXT
+  DOC_ISSUES="${DOC_ISSUES}${1}${TAB}${2}${NL}"
+}
+
+# doctor_ctx CATEGORY ASSISTANT SCOPE PATH -> aligned context string
+doctor_ctx() {
+  printf '%-18s %-8s %-8s %s' "$1" "$2" "$3" "$4"
+}
+
+# doctor_check_skill SKILL_DIR SKILL_MD ASSISTANT SCOPE
+doctor_check_skill() {
+  local _dir=$1 _md=$2 _a=$3 _s=$4 _first _name _desc
+  _first=$(LC_ALL=C sed -n '1p' "$_md" 2>/dev/null | tr -d '\015')
+  if [ "$_first" != "---" ]; then
+    doctor_issue error "$(doctor_ctx 'invalid frontmatter' "$_a" "$_s" "$_md")"
+    return 0
+  fi
+  _name=$(trim "$(unquote "$(trim "$(extract_fm_field "$_md" name)")")")
+  [ -n "$_name" ] || doctor_issue warn "$(doctor_ctx 'no name:' "$_a" "$_s" "$_md")"
+  _desc=$(extract_desc "$_md")
+  [ -n "$_desc" ] || doctor_issue warn "$(doctor_ctx 'no description' "$_a" "$_s" "$_md")"
+}
+
+# doctor_scan_dir DIR ASSISTANT SCOPE  (callback for walk_source_dirs)
+doctor_scan_dir() {
+  local _d=$1 _a=$2 _s=$3 _e _sub _md
+  [ -d "$_d" ] || return 0
+  DOC_DIRS=$((DOC_DIRS + 1))
+  shopt -s nullglob
+  # Broken symlinks (file or dir) directly under the container.
+  for _e in "$_d"/*; do
+    if [ -L "$_e" ] && [ ! -e "$_e" ]; then
+      doctor_issue error "$(doctor_ctx 'broken symlink' "$_a" "$_s" "$_e")"
+    fi
+  done
+  # Single-skill root (DIR/SKILL.md).
+  if [ -f "$_d/SKILL.md" ]; then
+    doctor_check_skill "$_d" "$_d/SKILL.md" "$_a" "$_s"
+  fi
+  # Skills container (DIR/*/SKILL.md).
+  for _sub in "$_d"/*/; do
+    _sub=${_sub%/}
+    _md="$_sub/SKILL.md"
+    if [ ! -f "$_md" ]; then
+      if [ -L "$_md" ]; then
+        doctor_issue error "$(doctor_ctx 'broken symlink' "$_a" "$_s" "$_md")"
+      else
+        doctor_issue error "$(doctor_ctx 'missing SKILL.md' "$_a" "$_s" "$_sub")"
+      fi
+      continue
+    fi
+    doctor_check_skill "$_sub" "$_md" "$_a" "$_s"
+  done
+  shopt -u nullglob
+}
+
+run_doctor() {
+  local _nskills _errs _warns _dups _cnt _name _locs
+  DOC_ISSUES=""
+  DOC_DIRS=0
+
+  discover  # fills RECORDS (for duplicate analysis + skill count)
+  walk_source_dirs doctor_scan_dir
+
+  # Duplicate skill names (same name from >1 record).
+  _dups=$(printf '%s' "$RECORDS" | LC_ALL=C awk -F"$TAB" '
+    NF { cnt[$4]++; locs[$4]=locs[$4] (locs[$4]==""?"":", ") $2"/"$3 }
+    END { for (n in cnt) if (cnt[n] > 1) printf "%d\t%s\t%s\n", cnt[n], n, locs[n] }')
+  while IFS="$TAB" read -r _cnt _name _locs; do
+    [ -n "$_name" ] || continue
+    doctor_issue warn "$(printf '%-18s %s x%s  (%s)' 'duplicate name' "$_name" "$_cnt" "$_locs")"
+  done <<EOF
+$_dups
+EOF
+
+  _nskills=$(printf '%s' "$RECORDS" | LC_ALL=C awk 'NF' | wc -l | tr -d ' ')
+  _errs=$(printf '%s' "$DOC_ISSUES" | LC_ALL=C awk -F"$TAB" '$1=="error"' | wc -l | tr -d ' ')
+  _warns=$(printf '%s' "$DOC_ISSUES" | LC_ALL=C awk -F"$TAB" '$1=="warn"' | wc -l | tr -d ' ')
+
+  if [ -z "$DOC_ISSUES" ]; then
+    printf 'No problems found. Checked %s skill(s) across %s source director(ies).\n' \
+      "$_nskills" "$DOC_DIRS"
+    return 0
+  fi
+
+  printf 'Skill diagnostics:\n\n'
+  printf '%s' "$DOC_ISSUES" | LC_ALL=C sort -t "$TAB" -k1,1 -k2,2 \
+    | while IFS="$TAB" read -r _sev _text; do
+        [ -n "$_sev" ] || continue
+        case "$_sev" in
+          error) _lbl=$(cw 31 'ERROR') ;;
+          warn) _lbl=$(cw 33 'WARN ') ;;
+          *) _lbl=$_sev ;;
+        esac
+        printf '%s  %s\n' "$_lbl" "$_text"
+      done
+
+  printf '\nChecked %s skill(s) across %s source director(ies); %s error(s), %s warning(s).\n' \
+    "$_nskills" "$DOC_DIRS" "$_errs" "$_warns"
+
+  [ "$_errs" -eq 0 ]
+}
+
+# ---------------------------------------------------------------------------
+# Usage / help
+# ---------------------------------------------------------------------------
+usage() { # FD
+  cat >&"$1" <<EOF
+Usage: $PROG [--help] [--no-color] [--list] [--doctor]
+
+Browse Claude, Codex, and OpenCode skills with fzf.
+
+Skills are discovered from the current working location:
+  - project : .claude/.opencode/.agents/.codex skills dirs in the current
+              directory and its parents (up to your home directory)
+  - global  : ~/.claude/skills, ~/.config/opencode/skills, ~/.agents/skills,
+              ~/.codex/skills
+  - built-in: ~/.claude/plugins/**/skills, /etc/codex/skills
+
+Each skill is labeled with its assistant: claude, codex, opencode, or
+"standard" for the shared .agents/skills location (read by multiple agents).
+
+In color mode the skill name is cyan and the assistant is grey, inside a
+cyan/grey fzf theme; assistant and scope also carry text labels, so entries
+stay distinguishable with --no-color or on color-less terminals.
+The preview pane shows metadata plus the first $EXCERPT_LINES lines of the
+skill file. If 'bat' (or 'batcat') is installed and color is enabled, the
+excerpt is syntax-highlighted using the Nord theme (override with
+SKILL_BROWSER_BAT_THEME); otherwise it is shown as plain text. Selecting a
+skill prints its metadata block. The tool is read-only and never executes
+skill content.
+
+Options:
+  --help, -h   Show this help and exit.
+  --no-color   Disable decorative colors (text labels are kept).
+  --list       Print discovered skills to stdout without launching fzf.
+  --doctor     Report problems (missing SKILL.md, invalid frontmatter, broken
+               symlinks, duplicate names) and exit. Exit status is non-zero
+               when errors are found. Read-only.
+
+Keys (interactive fzf view):
+  enter    Select skill (print its metadata block).
+  alt-f    Cycle scope filter:     all -> project -> global -> built-in -> all
+  alt-a    Cycle assistant filter: all -> claude -> codex -> opencode ->
+           standard -> all
+  ctrl-o   Open the highlighted SKILL.md in \$PAGER (read-only).
+  ctrl-/   Toggle the preview pane.
+  ?        Show this key map in the preview pane.
+  esc      Quit without selecting.
+
+Environment:
+  SKILL_BROWSER_CLAUDE_PATHS    Extra Claude skill source paths   (colon-separated)
+  SKILL_BROWSER_OPENCODE_PATHS  Extra OpenCode skill source paths (colon-separated)
+  SKILL_BROWSER_CODEX_PATHS     Extra Codex skill source paths    (colon-separated)
+  SKILL_BROWSER_BAT_THEME       bat theme for the preview excerpt (default: Nord)
+  NO_COLOR                      If set, disables colors.
+
+Notes:
+  - Path lists use PATH-style ':' separators; empty segments are ignored and
+    paths containing literal ':' are not supported.
+  - Positional arguments are not accepted in this version.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Interactive run
+# ---------------------------------------------------------------------------
+run_interactive() {
+  local _lines _preview _sel _code _name _assist _scope _stype _path _desc \
+        _state _pager _selfq _rs _ra
+  if ! command -v fzf >/dev/null 2>&1; then
+    printf '%s: error: fzf is required but was not found on PATH.\n' "$PROG" >&2
+    printf 'Install fzf (https://github.com/junegunn/fzf) and try again.\n' >&2
+    return 1
+  fi
+
+  _lines=$(build_fzf_lines)
+  if [ -z "$_lines" ]; then
+    print_troubleshooting
+    return 0
+  fi
+
+  # Per-run state dir holds the current scope/assistant filter selections so
+  # the f/a reload binds can cycle them across keypresses.
+  _state=$(mktemp -d "${TMPDIR:-/tmp}/skillz.XXXXXX" 2>/dev/null) || _state=""
+  [ -n "$_state" ] && trap "rm -rf '$_state'" EXIT
+
+  _selfq="'$SELF'"
+  _pager=${PAGER:-less}
+  _preview="$_selfq __preview {3} {4} {2} {5} {6} $COLOR"
+  _rs="$_selfq __reload scope '$_state' $COLOR"
+  _ra="$_selfq __reload assist '$_state' $COLOR"
+
+  set -- \
+    --delimiter="$TAB" \
+    --with-nth=1 \
+    --nth=1 \
+    --no-multi \
+    --prompt='skills> ' \
+    --header='alt-f scope · alt-a assistant · ctrl-o open · ctrl-/ preview · ? help' \
+    --preview="$_preview" \
+    --preview-window='right,50%,wrap' \
+    --bind="alt-f:reload($_rs)" \
+    --bind="alt-a:reload($_ra)" \
+    --bind="ctrl-o:execute($_pager {6})" \
+    --bind='ctrl-/:toggle-preview' \
+    --bind="?:preview($_selfq __keymap)"
+  if [ "$COLOR" = 1 ]; then
+    # fzf chrome theme (cyan accents, grey header/info/border), matching ocsz.
+    set -- "$@" --ansi \
+      --color='hl:cyan,hl+:cyan:bold,pointer:cyan,marker:cyan,prompt:cyan,spinner:cyan,info:bright-black,header:bright-black,border:bright-black'
+  fi
+
+  _sel=$(printf '%s\n' "$_lines" | fzf "$@")
+  _code=$?
+  # 0 = selection; 1 = no match; 130 = interrupted/ESC. Only treat >1 (other
+  # than 130) as a real error.
+  if [ "$_code" -ne 0 ]; then
+    if [ "$_code" -eq 1 ] || [ "$_code" -eq 130 ]; then
+      return 0
+    fi
+    return "$_code"
+  fi
+  [ -n "$_sel" ] || return 0
+
+  _name=$(printf '%s' "$_sel" | cut -d "$TAB" -f2)
+  _assist=$(printf '%s' "$_sel" | cut -d "$TAB" -f3)
+  _scope=$(printf '%s' "$_sel" | cut -d "$TAB" -f4)
+  _stype=$(printf '%s' "$_sel" | cut -d "$TAB" -f5)
+  _path=$(printf '%s' "$_sel" | cut -d "$TAB" -f6)
+  _desc=$(printf '%s' "$_sel" | cut -d "$TAB" -f7)
+  print_metadata_block "$_name" "$_assist" "$_scope" "$_stype" "$_path" "$_desc"
+}
+
+run_list() {
+  local _lines
+  _lines=$(build_display_lines)
+  if [ -z "$_lines" ]; then
+    print_troubleshooting
+    return 0
+  fi
+  printf '%s\n' "$_lines"
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+main() {
+  # Internal hooks (invoked by fzf preview/reload binds).
+  case "${1:-}" in
+    __preview) shift; do_preview "$@"; return 0 ;;
+    __reload) shift; cmd_reload "$@"; return 0 ;;
+    __keymap) print_keymap; return 0 ;;
+  esac
+
+  color_init
+  _mode=interactive
+  _end_opts=0
+
+  while [ "$#" -gt 0 ]; do
+    if [ "$_end_opts" -eq 0 ]; then
+      case "$1" in
+        --) _end_opts=1; shift; continue ;;
+        -h | --help) usage 1; return 0 ;;
+        --no-color) COLOR=0; shift; continue ;;
+        --list) _mode=list; shift; continue ;;
+        --doctor) _mode=doctor; shift; continue ;;
+        --*)
+          printf '%s: error: unknown option: %s\n\n' "$PROG" "$1" >&2
+          usage 2
+          return 2
+          ;;
+        -?*)
+          printf '%s: error: unknown option: %s\n\n' "$PROG" "$1" >&2
+          usage 2
+          return 2
+          ;;
+      esac
+    fi
+    # Any positional argument is unsupported in v1.
+    printf '%s: error: unexpected argument: %s\n\n' "$PROG" "$1" >&2
+    usage 2
+    return 2
+  done
+
+  case "$_mode" in
+    doctor) run_doctor ;;
+    list) discover; run_list ;;
+    *) discover; run_interactive ;;
+  esac
+}
+
+main "$@"
